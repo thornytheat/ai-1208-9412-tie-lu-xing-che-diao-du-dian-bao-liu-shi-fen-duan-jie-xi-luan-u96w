@@ -24,6 +24,11 @@ ROUTE_CATALOG: list[dict[str, str]] = [
         "description": "Ingest a raw byte chunk into a streaming wire",
     },
     {
+        "method": "POST",
+        "path": "/api/v1/wires/<id>/resume",
+        "description": "Reconnect a wire and re-anchor it onto its durable replay checkpoint",
+    },
+    {
         "method": "GET",
         "path": "/api/v1/wires/<id>/orders",
         "description": "Fetch committed orders, quarantined half-frames, and telemetry for a wire",
@@ -213,6 +218,22 @@ class RailDispatchRequestHandler(BaseHTTPRequestHandler):
             return
 
         parts = [p for p in path.split("/") if p]
+        if len(parts) == 5 and parts[:3] == ["api", "v1", "wires"] and parts[4] == "resume":
+            wire_id = parts[3]
+            bureau_id = str(body.get("bureau_id", "")).strip()
+            if not bureau_id:
+                self._send_json(
+                    HTTPStatus.BAD_REQUEST,
+                    {"error": "bureau_id is required to resume a wire"},
+                )
+                return
+            try:
+                result = self.server.engine.resume_wire(wire_id, bureau_id)
+                self._send_json(HTTPStatus.OK, result)
+            except WireIntakeError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, exc.to_dict())
+            return
+
         if len(parts) == 5 and parts[:3] == ["api", "v1", "wires"] and parts[4] == "chunks":
             wire_id = parts[3]
             try:
@@ -225,7 +246,13 @@ class RailDispatchRequestHandler(BaseHTTPRequestHandler):
                 else:
                     raw_bytes = b""
                 is_eof = bool(body.get("is_eof", False))
-                result = self.server.engine.ingest_chunk(wire_id, raw_bytes, is_eof=is_eof)
+                stream_offset = body.get("stream_offset")
+                result = self.server.engine.ingest_chunk(
+                    wire_id,
+                    raw_bytes,
+                    is_eof=is_eof,
+                    stream_offset=int(stream_offset) if stream_offset is not None else None,
+                )
                 self._send_json(HTTPStatus.OK, result)
             except (ValueError, TypeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid chunk encoding: {exc}"})

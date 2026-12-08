@@ -15,14 +15,50 @@ class IncrementalUtf8RepairDecoder:
     codepoint indices, byte offsets, and repair records.
     """
 
-    def __init__(self, *, strip_leading_bom: bool = True) -> None:
+    def __init__(self, *, strip_leading_bom: bool = True, origin_offset: int = 0) -> None:
         self._strip_leading_bom = strip_leading_bom
+        self._origin_offset = origin_offset
         self._pending = bytearray()
-        self._pending_start_offset = 0
+        self._pending_start_offset = origin_offset
         self._expected_len = 0
         self._lower_bound = 0x80
         self._upper_bound = 0xBF
-        self._byte_cursor = 0
+        self._byte_cursor = origin_offset
+        self._char_cursor = 0
+        self._seen_any_char = False
+        self._bom_stripped = False
+        self._total_repairs = 0
+
+    @property
+    def origin_offset(self) -> int:
+        """Absolute wire byte offset at which this decoder's logical stream begins."""
+        return self._origin_offset
+
+    @property
+    def pending_bytes(self) -> int:
+        """Number of lead bytes of a multibyte sequence awaiting continuation."""
+        return len(self._pending)
+
+    def set_origin(self, absolute_offset: int) -> None:
+        """Move the byte-cursor origin onto an absolute stream offset.
+
+        Preserves a dangling multibyte sequence (including its start offset) so a chunk
+        boundary splitting a CJK character still produces contiguous absolute offsets.
+        """
+        self._origin_offset = int(absolute_offset)
+        if self._expected_len == 0:
+            self._byte_cursor = int(absolute_offset)
+            self._pending_start_offset = int(absolute_offset)
+
+    def reanchor(self, origin_offset: int) -> None:
+        """Re-base the decoder onto an absolute stream offset after a replay reconnection."""
+        self._origin_offset = origin_offset
+        self._pending.clear()
+        self._pending_start_offset = origin_offset
+        self._expected_len = 0
+        self._lower_bound = 0x80
+        self._upper_bound = 0xBF
+        self._byte_cursor = origin_offset
         self._char_cursor = 0
         self._seen_any_char = False
         self._bom_stripped = False
@@ -30,16 +66,7 @@ class IncrementalUtf8RepairDecoder:
 
     def reset(self) -> None:
         """Reset decoder state to start of a fresh byte stream."""
-        self._pending.clear()
-        self._pending_start_offset = 0
-        self._expected_len = 0
-        self._lower_bound = 0x80
-        self._upper_bound = 0xBF
-        self._byte_cursor = 0
-        self._char_cursor = 0
-        self._seen_any_char = False
-        self._bom_stripped = False
-        self._total_repairs = 0
+        self.reanchor(self._origin_offset)
 
     def _emit_char(
         self,

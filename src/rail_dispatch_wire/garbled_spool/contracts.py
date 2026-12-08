@@ -76,6 +76,7 @@ class SpoolSummary:
     encoding_issues_logged: int
     by_error_code: dict[str, int]
     by_source: dict[str, int]
+    replay_duplicates_suppressed: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -84,4 +85,5 @@ class SpoolSummary:
             "encoding_issues_logged": self.encoding_issues_logged,
             "by_error_code": dict(self.by_error_code),
             "by_source": dict(self.by_source),
+            "replay_duplicates_suppressed": self.replay_duplicates_suppressed,
         }

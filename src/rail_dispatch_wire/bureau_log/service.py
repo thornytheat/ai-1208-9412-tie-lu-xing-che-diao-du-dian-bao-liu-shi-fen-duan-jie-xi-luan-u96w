@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 import sqlite3
@@ -104,7 +105,31 @@ class BureauLogStore:
                     byte_end INTEGER NOT NULL,
                     reason TEXT NOT NULL,
                     raw_preview TEXT NOT NULL,
+                    dedup_key TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS wire_replay_checkpoints (
+                    wire_id TEXT PRIMARY KEY,
+                    bureau_id TEXT NOT NULL,
+                    durable_offset INTEGER NOT NULL,
+                    half_frame_prefix BLOB NOT NULL DEFAULT x'',
+                    half_frame_offset INTEGER NOT NULL DEFAULT 0,
+                    frame_start_offset INTEGER NOT NULL DEFAULT 0,
+                    in_flight_rulebook_version TEXT NOT NULL DEFAULT '',
+                    in_flight_seq INTEGER NOT NULL DEFAULT 0,
+                    last_seq INTEGER NOT NULL DEFAULT 0,
+                    frames_completed INTEGER NOT NULL DEFAULT 0,
+                    frames_faulted INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS wire_replay_dedup (
+                    wire_id TEXT NOT NULL,
+                    dedup_scope TEXT NOT NULL,
+                    dedup_key TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (wire_id, dedup_scope, dedup_key)
                 );
 
                 CREATE TABLE IF NOT EXISTS rollback_audit (
@@ -118,6 +143,23 @@ class BureauLogStore:
                     reason TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                """
+            )
+            self._migrate_quarantine_schema()
+
+    def _migrate_quarantine_schema(self) -> None:
+        """Add idempotency column to quarantine tables created by earlier revisions."""
+        with self._lock:
+            cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(quarantine_audit);").fetchall()}
+            if "dedup_key" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE quarantine_audit ADD COLUMN dedup_key TEXT NOT NULL DEFAULT '';"
+                )
+            self._conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_quarantine_dedup
+                    ON quarantine_audit (wire_id, dedup_key)
+                    WHERE dedup_key <> '';
                 """
             )
 
@@ -636,6 +678,33 @@ class BureauLogStore:
             ).fetchall()
         return [self._row_to_order(r) for r in rows]
 
+    @staticmethod
+    def build_command_dedup_key(*, wire_id: str, error_code: str, cmd_no: str) -> str:
+        """Identity of one logical command-level rejection, stable across frame stages."""
+        basis = "cmd|".join([wire_id, error_code, cmd_no.strip()])
+        return hashlib.sha256(basis.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def build_quarantine_dedup_key(
+        *,
+        error_code: str,
+        rulebook_version: str,
+        byte_start: int,
+        byte_end: int,
+        cmd_no: str = "",
+    ) -> str:
+        """Deterministic identity of one logical quarantine event, stable across replays."""
+        basis = "|".join(
+            [
+                error_code,
+                rulebook_version,
+                str(int(byte_start)),
+                str(int(byte_end)),
+                cmd_no.strip(),
+            ]
+        )
+        return hashlib.sha256(basis.encode("utf-8")).hexdigest()
+
     def record_quarantine(
         self,
         *,
@@ -647,17 +716,68 @@ class BureauLogStore:
         byte_end: int,
         reason: str,
         raw_preview: str,
+        dedup_key: str = "",
+        cmd_no: str = "",
     ) -> int:
+        """Idempotently persist a quarantine record.
+
+        Returns the audit_id. When an identical logical event (same wire + dedup_key)
+        was already journaled, the existing row is returned and no new row is written,
+        so replayed bytes never duplicate the quarantine ledger.
+        """
+        audit_id, _ = self.record_quarantine_ex(
+            wire_id=wire_id,
+            bureau_id=bureau_id,
+            error_code=error_code,
+            rulebook_version=rulebook_version,
+            byte_start=byte_start,
+            byte_end=byte_end,
+            reason=reason,
+            raw_preview=raw_preview,
+            dedup_key=dedup_key,
+            cmd_no=cmd_no,
+        )
+        return audit_id
+
+    def record_quarantine_ex(
+        self,
+        *,
+        wire_id: str,
+        bureau_id: str,
+        error_code: str,
+        rulebook_version: str,
+        byte_start: int,
+        byte_end: int,
+        reason: str,
+        raw_preview: str,
+        dedup_key: str = "",
+        cmd_no: str = "",
+    ) -> tuple[int, bool]:
+        """Idempotent quarantine write returning ``(audit_id, newly_inserted)``."""
+        key = dedup_key or self.build_quarantine_dedup_key(
+            error_code=error_code,
+            rulebook_version=rulebook_version,
+            byte_start=byte_start,
+            byte_end=byte_end,
+            cmd_no=cmd_no,
+        )
         now = _utc_now()
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE;")
             try:
+                existing = self._conn.execute(
+                    "SELECT audit_id FROM quarantine_audit WHERE wire_id = ? AND dedup_key = ?;",
+                    (wire_id, key),
+                ).fetchone()
+                if existing is not None:
+                    self._conn.execute("COMMIT;")
+                    return int(existing["audit_id"]), False
                 cur = self._conn.execute(
                     """
                     INSERT INTO quarantine_audit (
                         wire_id, bureau_id, error_code, rulebook_version,
-                        byte_start, byte_end, reason, raw_preview, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        byte_start, byte_end, reason, raw_preview, dedup_key, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                     """,
                     (
                         wire_id,
@@ -668,15 +788,122 @@ class BureauLogStore:
                         byte_end,
                         reason,
                         raw_preview[:240],
+                        key,
                         now,
                     ),
                 )
                 audit_id = int(cur.lastrowid)
                 self._conn.execute("COMMIT;")
-                return audit_id
+                return audit_id, True
             except Exception:
                 self._conn.execute("ROLLBACK;")
                 raise
+
+    # ----- Replay checkpoint / exactly-once dedup ledger ---------------------------
+
+    def save_wire_checkpoint(self, checkpoint: dict[str, object]) -> None:
+        """Upsert the durable resumption checkpoint (byte boundary + half-frame prefix)."""
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._conn.execute(
+                    """
+                    INSERT INTO wire_replay_checkpoints (
+                        wire_id, bureau_id, durable_offset, half_frame_prefix, half_frame_offset,
+                        frame_start_offset, in_flight_rulebook_version, in_flight_seq,
+                        last_seq, frames_completed, frames_faulted, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(wire_id) DO UPDATE SET
+                        bureau_id = excluded.bureau_id,
+                        durable_offset = excluded.durable_offset,
+                        half_frame_prefix = excluded.half_frame_prefix,
+                        half_frame_offset = excluded.half_frame_offset,
+                        frame_start_offset = excluded.frame_start_offset,
+                        in_flight_rulebook_version = excluded.in_flight_rulebook_version,
+                        in_flight_seq = excluded.in_flight_seq,
+                        last_seq = excluded.last_seq,
+                        frames_completed = excluded.frames_completed,
+                        frames_faulted = excluded.frames_faulted,
+                        updated_at = excluded.updated_at;
+                    """,
+                    (
+                        str(checkpoint["wire_id"]),
+                        str(checkpoint["bureau_id"]),
+                        int(checkpoint["durable_offset"]),
+                        bytes(checkpoint.get("half_frame_prefix", b"")),
+                        int(checkpoint.get("half_frame_offset", 0)),
+                        int(checkpoint.get("frame_start_offset", 0)),
+                        str(checkpoint.get("in_flight_rulebook_version", "")),
+                        int(checkpoint.get("in_flight_seq", 0)),
+                        int(checkpoint.get("last_seq", 0)),
+                        int(checkpoint.get("frames_completed", 0)),
+                        int(checkpoint.get("frames_faulted", 0)),
+                        now,
+                    ),
+                )
+                self._conn.execute("COMMIT;")
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def load_wire_checkpoint(self, wire_id: str) -> dict[str, object] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM wire_replay_checkpoints WHERE wire_id = ?;",
+                (wire_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "wire_id": row["wire_id"],
+            "bureau_id": row["bureau_id"],
+            "durable_offset": int(row["durable_offset"]),
+            "half_frame_prefix": bytes(row["half_frame_prefix"]),
+            "half_frame_offset": int(row["half_frame_offset"]),
+            "frame_start_offset": int(row["frame_start_offset"]),
+            "in_flight_rulebook_version": row["in_flight_rulebook_version"],
+            "in_flight_seq": int(row["in_flight_seq"]),
+            "last_seq": int(row["last_seq"]),
+            "frames_completed": int(row["frames_completed"]),
+            "frames_faulted": int(row["frames_faulted"]),
+            "updated_at": row["updated_at"],
+        }
+
+    def replay_dedup_seen(self, wire_id: str, scope: str, key: str) -> bool:
+        """Return True if the key was already processed; otherwise register and return False."""
+        now = _utc_now()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                existing = self._conn.execute(
+                    "SELECT 1 FROM wire_replay_dedup WHERE wire_id = ? AND dedup_scope = ? AND dedup_key = ?;",
+                    (wire_id, scope, key),
+                ).fetchone()
+                if existing is not None:
+                    self._conn.execute("COMMIT;")
+                    return True
+                self._conn.execute(
+                    """
+                    INSERT INTO wire_replay_dedup (wire_id, dedup_scope, dedup_key, created_at)
+                    VALUES (?, ?, ?, ?);
+                    """,
+                    (wire_id, scope, key, now),
+                )
+                self._conn.execute("COMMIT;")
+                return False
+            except Exception:
+                self._conn.execute("ROLLBACK;")
+                raise
+
+    def list_wire_checkpoints(self) -> list[dict[str, object]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT wire_id, durable_offset, half_frame_offset, frame_start_offset, "
+                "in_flight_rulebook_version, in_flight_seq, last_seq, frames_completed, frames_faulted "
+                "FROM wire_replay_checkpoints ORDER BY wire_id ASC;"
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def list_quarantines(
         self,

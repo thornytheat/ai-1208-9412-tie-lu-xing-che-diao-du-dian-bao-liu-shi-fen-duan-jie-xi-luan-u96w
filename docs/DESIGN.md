@@ -6,6 +6,7 @@
 
 ```
 Raw Bytes -> telegraph_rx (有界队列/反压)
+          -> replay_journal (断点/重送分界仲裁、半包前缀账本、精确一次)
           -> encoding_repair (增量 UTF-8/BOM 状态机与偏移映射)
           -> segment_lexer (跨切分 ZCZC/段头/转义斜杠/NNNN 词法器)
           -> order_wire_fsm (电报协议状态机与半包异常发射)
@@ -18,13 +19,21 @@ wire_fuzzer (1字节/随机切分/整包等价验证、tracemalloc 压测、乱�
 ## 2. 模块依赖层级（DAG）
 
 - **Layer 0**：`telegraph_rx`、`encoding_repair`、`bureau_log`（零跨子包依赖）
-- **Layer 1**：`segment_lexer`（仅依赖 `encoding_repair.contracts`）
+- **Layer 1**：`segment_lexer`（仅依赖 `encoding_repair.contracts`）、`replay_journal`（仅依赖 `bureau_log.service`）
 - **Layer 2**：`order_wire_fsm`（依赖 `segment_lexer.contracts`、`bureau_log.contracts`）
 - **Layer 3**：`track_validator`（依赖 `order_wire_fsm.contracts`、`bureau_log.contracts`、`bureau_log.service`）
 - **Layer 4**：`garbled_spool`（依赖 `encoding_repair.contracts`、`order_wire_fsm.contracts`、`track_validator.contracts`、`bureau_log.service`）
 - **Layer 5**：`wire_fuzzer`（经公开门面驱动全链路验证与基准测试）
 
 ## 3. 关键工程机制
+
+### 3.0 断线重连与服务重启的精确一次语义（replay_journal）
+- **双偏移模型**：`durable_offset` 永远停在*帧边界*——即最后一个结果（提交或检疫）已落库的帧的结束位置；开放半包的字节不计入安全边界，而以 `half_frame_prefix` 单独持久化（含其帧起始绝对偏移、序号与诞生时的规则版本）。
+- **重送分界仲裁**：`ReplayCoordinator.classify` 依据重送块的绝对 `stream_offset` 与安全点，将字节切为 `REPLAY_DUPLICATE` / `REPLAY_HALF_FRAME`（已确认前缀，抑制）与 `NEW_BYTES`（仅这部分进入有界队列与解析管线），部分重叠块在断点处精确切分。
+- **重启半包补齐**：重锚（re-anchor）时以*静音模式*回放持久化半包前缀，重建 decoder/lexer/FSM 的在途状态但不发射任何事件、不写台账；重送后缀由此与原命令拼接，首条封锁令不丢、不重复。
+- **精确一次台账**：`dispatch_orders` 以 `(bureau_id, cmd_no)` 唯一约束 + 载荷哈希实现命令簿幂等；`quarantine_audit` 以稳定 `dedup_key`（字节级或命令级）唯一索引，重放同一逻辑事件返回既有行，检疫台账不重复。
+- **规则版本钉住**：开放帧持久化其 `RULE:` 版本；运行图切换后，旧版在途半包即便补齐 `NNNN` 仍按旧版触发 `ERR_STALE_RULEBOOK_VERSION` 隔离，不会被当作新版命令补交。
+- **有界内存**：协调器每条线仅维护一个有界状态条目（无逐块历史）；纯重放块不产生 SQL 写入（checkpoint 签名未变即跳过），峰值内存不随重连/重送次数上涨。
 
 ### 3.1 任意字节切分不变性
 - `encoding_repair` 实现字节级 UTF-8 状态机，逐字节维护挂起多字节序列及首字节下界/上界（区分过长编码、UTF-16 代理项与超界引导字节），确保跨包拆分的中文站名（如 `北京南站`）与前导 BOM 在 1 字节、随机切分与整包输入下产出完全一致的字符流、字节偏移和修复列表。

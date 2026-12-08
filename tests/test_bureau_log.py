@@ -125,6 +125,55 @@ class TestBureauLog(unittest.TestCase):
             self.store.commit_order(self._order_req(cmd_no="BJ-OLD", rulebook_version="TT-V0"))
         self.assertEqual(ctx.exception.code, BureauLogErrorCode.ERR_STALE_RULEBOOK_VERSION)
 
+    def test_legacy_quarantine_table_migrates_and_dedupes(self) -> None:
+        legacy_path = Path(self._tmp.name) / "legacy.sqlite3"
+        import sqlite3
+
+        conn = sqlite3.connect(legacy_path)
+        conn.execute(
+            """
+            CREATE TABLE quarantine_audit (
+                audit_id INTEGER PRIMARY KEY AUTOINCREMENT, wire_id TEXT, bureau_id TEXT,
+                error_code TEXT, rulebook_version TEXT, byte_start INTEGER, byte_end INTEGER,
+                reason TEXT, raw_preview TEXT, created_at TEXT
+            );
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        migrated = BureauLogStore(legacy_path)
+        try:
+            cols = {
+                r["name"]
+                for r in migrated._conn.execute("PRAGMA table_info(quarantine_audit);").fetchall()
+            }
+            self.assertIn("dedup_key", cols)
+            first = migrated.record_quarantine(
+                wire_id="w",
+                bureau_id="BJ",
+                error_code="ERR_X",
+                rulebook_version="v",
+                byte_start=1,
+                byte_end=2,
+                reason="r",
+                raw_preview="p",
+            )
+            second = migrated.record_quarantine(
+                wire_id="w",
+                bureau_id="BJ",
+                error_code="ERR_X",
+                rulebook_version="v",
+                byte_start=1,
+                byte_end=2,
+                reason="different reason",
+                raw_preview="different",
+            )
+            self.assertEqual(first, second)
+            self.assertEqual(len(migrated.list_quarantines(wire_id="w")), 1)
+        finally:
+            migrated.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,6 +38,7 @@ class GarbledSpoolService:
         self._total_by_source: Counter[str] = Counter()
         self._wire_by_code: dict[str, Counter[str]] = {}
         self._wire_by_source: dict[str, Counter[str]] = {}
+        self._suppressed_duplicates: Counter[str] = Counter()
 
     def _append_record(self, rec: QuarantineRecord, *, triggered_resync: bool) -> QuarantineRecord:
         with self._lock:
@@ -54,9 +55,33 @@ class GarbledSpoolService:
                 self._resync_counts[rec.wire_id] += 1
         return rec
 
+    def _note_suppressed(self, wire_id: str) -> None:
+        with self._lock:
+            self._suppressed_duplicates[wire_id] += 1
+
     def isolate_fsm_fault(self, fault: FrameFault) -> QuarantineRecord:
-        """Persist and spool a protocol/half-frame fault emitted by OrderWireFsm."""
-        audit_id = self._store.record_quarantine(
+        """Persist and spool a protocol/half-frame fault emitted by OrderWireFSM.
+
+        Replaying the same already-journaled fault returns the original record without
+        inserting a duplicate ledger row or growing in-memory counters.
+        """
+        # Stale-rulebook faults carry a command id and must collapse with the preview-stage
+        # quarantine written during a timetable switch for the same logical command.
+        if fault.error_code.value == "ERR_STALE_RULEBOOK_VERSION" and fault.cmd_no:
+            dedup_key = self._store.build_command_dedup_key(
+                wire_id=fault.wire_id,
+                error_code=fault.error_code.value,
+                cmd_no=fault.cmd_no,
+            )
+        else:
+            dedup_key = self._store.build_quarantine_dedup_key(
+                error_code=fault.error_code.value,
+                rulebook_version=fault.rulebook_version,
+                byte_start=fault.byte_start,
+                byte_end=fault.byte_end,
+                cmd_no=fault.cmd_no,
+            )
+        audit_id, inserted = self._store.record_quarantine_ex(
             wire_id=fault.wire_id,
             bureau_id=fault.bureau_id,
             error_code=fault.error_code.value,
@@ -65,6 +90,8 @@ class GarbledSpoolService:
             byte_end=fault.byte_end,
             reason=fault.reason,
             raw_preview=fault.raw_preview,
+            dedup_key=dedup_key,
+            cmd_no=fault.cmd_no,
         )
         triggered_resync = fault.error_code in RESYNC_FAULT_CODES
         record = QuarantineRecord(
@@ -81,12 +108,32 @@ class GarbledSpoolService:
             raw_preview=fault.raw_preview,
             resync_target="NEXT_ZCZC" if triggered_resync else "FRAME_DISCARDED",
         )
+        # Replay of an already-journaled fault: keep ledger and counters unchanged.
+        if not inserted:
+            self._note_suppressed(fault.wire_id)
+            return record
         return self._append_record(record, triggered_resync=triggered_resync)
 
     def isolate_validation_rejection(self, outcome: ValidationOutcome) -> QuarantineRecord:
         """Persist and spool a domain/conflict rejection from TrackOrderValidator."""
         err_code = outcome.error_code.value if outcome.error_code else "ERR_VALIDATION_REJECTED"
-        audit_id = self._store.record_quarantine(
+        if outcome.cmd_no:
+            # Command-level rejections (stale rulebook, conflict, bad payload...) dedup on
+            # the command identity so preview-stage and completion-stage logs collapse to one.
+            dedup_key = self._store.build_command_dedup_key(
+                wire_id=outcome.wire_id,
+                error_code=err_code,
+                cmd_no=outcome.cmd_no,
+            )
+        else:
+            dedup_key = self._store.build_quarantine_dedup_key(
+                error_code=err_code,
+                rulebook_version=outcome.rulebook_version,
+                byte_start=outcome.byte_start,
+                byte_end=outcome.byte_end,
+                cmd_no=outcome.cmd_no,
+            )
+        audit_id, inserted = self._store.record_quarantine_ex(
             wire_id=outcome.wire_id,
             bureau_id=outcome.bureau_id,
             error_code=err_code,
@@ -95,6 +142,8 @@ class GarbledSpoolService:
             byte_end=outcome.byte_end,
             reason=outcome.reason,
             raw_preview=f"CMD={outcome.cmd_no} CONFLICT={outcome.conflicting_cmd}".strip(),
+            dedup_key=dedup_key,
+            cmd_no=outcome.cmd_no,
         )
         record = QuarantineRecord(
             record_id=audit_id,
@@ -111,6 +160,9 @@ class GarbledSpoolService:
             raw_preview=f"CMD={outcome.cmd_no}",
             resync_target="NEXT_ZCZC",
         )
+        if not inserted:
+            self._note_suppressed(outcome.wire_id)
+            return record
         return self._append_record(record, triggered_resync=False)
 
     def record_encoding_issues(
@@ -140,7 +192,13 @@ class GarbledSpoolService:
         byte_end = issues[-1].byte_offset + issues[-1].byte_length
         raw_preview = " ".join(i.raw_hex for i in issues[:12])
         reason = f"high-density UTF-8 interference burst ({len(issues)} invalid runs)"
-        audit_id = self._store.record_quarantine(
+        dedup_key = self._store.build_quarantine_dedup_key(
+            error_code="ERR_ENCODING_BURST",
+            rulebook_version=rulebook_version,
+            byte_start=byte_start,
+            byte_end=byte_end,
+        )
+        audit_id, inserted = self._store.record_quarantine_ex(
             wire_id=wire_id,
             bureau_id=bureau_id,
             error_code="ERR_ENCODING_BURST",
@@ -149,6 +207,7 @@ class GarbledSpoolService:
             byte_end=byte_end,
             reason=reason,
             raw_preview=raw_preview,
+            dedup_key=dedup_key,
         )
         record = QuarantineRecord(
             record_id=audit_id,
@@ -163,6 +222,9 @@ class GarbledSpoolService:
             raw_preview=raw_preview,
             resync_target="NEXT_ZCZC",
         )
+        if not inserted:
+            self._note_suppressed(wire_id)
+            return record
         return self._append_record(record, triggered_resync=True)
 
     def isolate_stale_previews(
@@ -177,7 +239,15 @@ class GarbledSpoolService:
                 f"in-flight preview CMD={adv.cmd_no} superseded by timetable switch "
                 f"from {adv.rulebook_version} to {new_rulebook_version}"
             )
-            audit_id = self._store.record_quarantine(
+            raw_preview = f"PREVIEW seq={adv.seq_no} CMD={adv.cmd_no}"
+            # One logical stale command is journaled once whether it is caught at preview
+            # eviction during a switch or at full-frame validation after reconnection.
+            dedup_key = self._store.build_command_dedup_key(
+                wire_id=adv.wire_id,
+                error_code="ERR_STALE_RULEBOOK_VERSION",
+                cmd_no=adv.cmd_no,
+            )
+            audit_id, inserted = self._store.record_quarantine_ex(
                 wire_id=adv.wire_id,
                 bureau_id=adv.bureau_id,
                 error_code="ERR_STALE_RULEBOOK_VERSION",
@@ -185,7 +255,9 @@ class GarbledSpoolService:
                 byte_start=0,
                 byte_end=0,
                 reason=reason,
-                raw_preview=f"PREVIEW seq={adv.seq_no} CMD={adv.cmd_no}",
+                raw_preview=raw_preview,
+                dedup_key=dedup_key,
+                cmd_no=adv.cmd_no,
             )
             rec = QuarantineRecord(
                 record_id=audit_id,
@@ -198,9 +270,12 @@ class GarbledSpoolService:
                 byte_end=0,
                 reason=reason,
                 cmd_no=adv.cmd_no,
-                raw_preview=f"PREVIEW seq={adv.seq_no} CMD={adv.cmd_no}",
+                raw_preview=raw_preview,
                 resync_target="NEXT_ZCZC",
             )
+            if not inserted:
+                self._note_suppressed(adv.wire_id)
+                continue
             created.append(self._append_record(rec, triggered_resync=True))
         return created
 
@@ -259,6 +334,7 @@ class GarbledSpoolService:
                     encoding_issues_logged=self._total_encoding_issues.get(wire_id, 0),
                     by_error_code=by_code,
                     by_source=by_source,
+                    replay_duplicates_suppressed=self._suppressed_duplicates.get(wire_id, 0),
                 )
             return SpoolSummary(
                 total_quarantined=sum(self._total_by_code.values()),
@@ -266,4 +342,5 @@ class GarbledSpoolService:
                 encoding_issues_logged=sum(self._total_encoding_issues.values()),
                 by_error_code=dict(self._total_by_code),
                 by_source=dict(self._total_by_source),
+                replay_duplicates_suppressed=sum(self._suppressed_duplicates.values()),
             )

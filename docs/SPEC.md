@@ -47,7 +47,8 @@ NNNN
 
 - `GET /healthz` -> `200 OK`，返回 `status`、`journal_mode`（`wal`）、`active_wires`、`validator_stats`、`spool_summary`。
 - `GET /routes` -> `200 OK`，返回已注册路由元数据列表。
-- `POST /api/v1/wires` -> `201 Created`，请求体 `{"wire_id", "bureau_id", "max_queue_bytes?", "max_chunk_bytes?"}`。
-- `POST /api/v1/wires/<id>/chunks` -> `200 OK`，请求体支持 `chunk_b64` / `chunk_hex` / `text` 及可选 `is_eof`，返回本批次新提交订单、挂起预览及检疫记录。
-- `GET /api/v1/wires/<id>/orders` -> `200 OK`，返回通道已提交命令单、待闭合预览、隔离检疫列表与各层遥测。
+- `POST /api/v1/wires` -> `201 Created`，请求体 `{"wire_id", "bureau_id", "max_queue_bytes?", "max_chunk_bytes?"}`。若该 wire 在 SQLite 中已存在断点，则响应附带 `resumed_from_checkpoint=true` 与 `checkpoint`，并自动重锚。
+- `POST /api/v1/wires/<id>/resume` -> `200 OK`，请求体 `{"bureau_id"}`，显式重连并依据持久化断点重锚 decoder/lexer/FSM（静音重建在途半包）。
+- `POST /api/v1/wires/<id>/chunks` -> `200 OK`，请求体支持 `chunk_b64` / `chunk_hex` / `text`、可选 `is_eof` 与可选绝对 `stream_offset`（缺省取已消费偏移）。响应含 `replay_boundary`（`NEW_BYTES`/`REPLAY_DUPLICATE`/`REPLAY_HALF_FRAME` 及重放/新字节计数）、`idempotent_replays`、本批次新提交订单、挂起预览、检疫记录与 `checkpoint`。已确认的重放字节不重新解析，命令簿与检疫台账保持精确一次。
+- `GET /api/v1/wires/<id>/orders` -> `200 OK`，返回通道已提交命令单、待闭合预览、隔离检疫列表、`replay` 断点遥测（安全边界/在途半包字节/钉住规则版本）与各层遥测。
 - `POST /api/v1/timetables` -> `201 Created`（首次注册）或 `200 OK`（带 `expected_revision` 原子切换版本与可选 `recall_active_orders`）；修订号冲突返回 `409 Conflict`。

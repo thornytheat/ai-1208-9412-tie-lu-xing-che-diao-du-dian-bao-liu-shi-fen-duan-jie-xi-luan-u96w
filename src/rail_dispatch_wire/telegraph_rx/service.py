@@ -239,6 +239,21 @@ class TelegraphRxHub:
             )
         return queue
 
+    def reopen_wire(self, config: WireConfig) -> BureauWireQueue:
+        """Re-arm a wire queue after an EOF/close so a reconnect can accept bytes again."""
+        config.validate()
+        with self._lock:
+            existing = self._wires.get(config.wire_id)
+            if existing is None:
+                queue = BureauWireQueue(config)
+                self._wires[config.wire_id] = queue
+                return queue
+            if existing.status == WireStatus.ACTIVE:
+                return existing
+            queue = BureauWireQueue(config)
+            self._wires[config.wire_id] = queue
+            return queue
+
     def push(self, wire_id: str, data: bytes, *, is_eof: bool = False) -> RawChunk:
         return self.get_wire(wire_id).push_bytes(data, is_eof=is_eof)
 

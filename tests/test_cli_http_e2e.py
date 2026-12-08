@@ -213,6 +213,71 @@ class TestCliHttpEndToEnd(unittest.TestCase):
             finally:
                 engine.close()
 
+    def test_http_resume_reanchors_half_frame_across_reconnect(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rail_http_resume_") as tmp_dir:
+            server = create_http_server(host="127.0.0.1", port=0, data_dir=tmp_dir)
+            port = server.server_address[1]
+            base_url = f"http://127.0.0.1:{port}"
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self._http_json(
+                    base_url,
+                    "POST",
+                    "/api/v1/timetables",
+                    {"bureau_id": "BJ-RS", "rulebook_version": "TT-RS-V1", "allowed_station_prefixes": ["BJ"]},
+                )
+                self._http_json(
+                    base_url,
+                    "POST",
+                    "/api/v1/wires",
+                    {"wire_id": "wire-rs", "bureau_id": "BJ-RS"},
+                )
+                full = (
+                    "ZCZC 0001\r\n"
+                    "CMD: BJ-RS-01\r\n"
+                    "RULE: TT-RS-V1\r\n"
+                    "LINE: 京沪高铁\\/北京南站\r\n"
+                    "TRACK: BJN/G01\r\n"
+                    "WINDOW: 2026-11-19 02:00..2026-11-19 03:00\r\n"
+                    "TEXT: 接触网检修\r\n"
+                    "NNNN\r\n"
+                ).encode("utf-8")
+                self._http_json(
+                    base_url,
+                    "POST",
+                    "/api/v1/wires/wire-rs/chunks",
+                    {"chunk_b64": base64.b64encode(full[:20]).decode("ascii")},
+                )
+                status, resume = self._http_json(
+                    base_url,
+                    "POST",
+                    "/api/v1/wires/wire-rs/resume",
+                    {"bureau_id": "BJ-RS"},
+                )
+                self.assertEqual(status, 200)
+                self.assertTrue(resume["resumed_from_checkpoint"])
+                self.assertEqual(resume["checkpoint"]["half_frame_length"], 20)
+
+                status, done = self._http_json(
+                    base_url,
+                    "POST",
+                    "/api/v1/wires/wire-rs/chunks",
+                    {
+                        "chunk_b64": base64.b64encode(full).decode("ascii"),
+                        "stream_offset": resume["checkpoint"]["frame_start_offset"],
+                    },
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(
+                    [o["cmd_no"] for o in done["committed_orders"]], ["BJ-RS-01"]
+                )
+                self.assertEqual(done["quarantined"], [])
+            finally:
+                server.shutdown()
+                server.server_close()
+                server.engine.close()
+
     def test_cli_demo_outputs_valid_json(self) -> None:
         buf = io.StringIO()
         orig = cli_main.__globals__["sys"].stdout

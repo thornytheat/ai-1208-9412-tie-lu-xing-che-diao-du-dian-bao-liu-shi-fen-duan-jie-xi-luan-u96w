@@ -120,6 +120,65 @@ def run_demo_workflow() -> dict[str, object]:
             engine.close()
 
 
+def run_replay_demo() -> dict[str, object]:
+    """Exercise reconnect resend, restart half-frame recovery, and bounded memory."""
+    import tracemalloc
+
+    def frame(seq: int, cmd: str, track_no: int, hour: int, version: str = "TT-RP-V1") -> bytes:
+        return (
+            f"ZCZC {seq:04d}\r\nCMD: {cmd}\r\nRULE: {version}\r\n"
+            "LINE: 京沪高铁\\/北京南站\r\n"
+            f"TRACK: BJN/G{track_no:02d}\r\n"
+            f"WINDOW: 2026-12-18 {hour:02d}:00..2026-12-18 {hour + 1:02d}:30\r\n"
+            "TEXT: 封锁作业\r\nNNNN\r\n"
+        ).encode("utf-8")
+
+    with tempfile.TemporaryDirectory(prefix="rail_replay_cli_") as tmp_dir:
+        f1 = frame(1, "RP-CMD-1", 1, 1)
+        f2 = frame(2, "RP-CMD-2", 2, 3)
+        f3 = frame(3, "RP-CMD-3", 3, 5)
+        engine = RailDispatchEngine(data_dir=Path(tmp_dir))
+        try:
+            engine.register_timetable("RP", "TT-RP-V1", ["BJ"])
+            engine.open_wire("wire-rp", "RP")
+            stream = f1 + f2
+            engine.ingest_chunk("wire-rp", stream, stream_offset=0)
+            # Repeated full resends of the already-acked span must add no ledger rows.
+            tracemalloc.start()
+            for _ in range(30):
+                suppressed = engine.ingest_chunk("wire-rp", stream, stream_offset=0)
+                assert suppressed["new_bytes_processed"] == 0
+            _, replay_peak = tracemalloc.get_traced_memory()
+            tracemalloc.stop()
+            # Breakpoint inside frame 3, then simulate a process restart.
+            engine.ingest_chunk("wire-rp", f3[:13], stream_offset=len(stream))
+            half_len = engine.replay.live_view("wire-rp").half_frame_prefix
+        finally:
+            engine.close()
+
+        restarted = RailDispatchEngine(data_dir=Path(tmp_dir))
+        try:
+            info = restarted.open_wire("wire-rp", "RP")
+            cp = info["checkpoint"]
+            result = restarted.ingest_chunk(
+                "wire-rp", f3, stream_offset=cp["frame_start_offset"]
+            )
+            snapshot = restarted.wire_orders_snapshot("wire-rp")
+            return {
+                "scenario": "reconnect_restart_exactly_once",
+                "resumed_from_checkpoint": info["resumed_from_checkpoint"],
+                "recovered_half_frame_bytes": len(half_len),
+                "stitched_commit": [o["cmd_no"] for o in result["committed_orders"]],
+                "command_book": [o["cmd_no"] for o in snapshot["orders"]],
+                "quarantine_ledger_size": len(snapshot["quarantined"]),
+                "replay_peak_memory_bytes": replay_peak,
+                "bounded_memory_ok": replay_peak < 8 * 1024 * 1024,
+                "checkpoint": snapshot["replay"],
+            }
+        finally:
+            restarted.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="rail-dispatch-wire",
@@ -128,6 +187,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     sub.add_parser("demo", help="Run realistic streaming dispatch demo and output JSON.")
+
+    sub.add_parser(
+        "replay",
+        help="Demo reconnect resend, restart half-frame recovery, and bounded memory.",
+    )
 
     bench = sub.add_parser("bench", help="Benchmark throughput, P95 latency, and tracemalloc peak memory.")
     bench.add_argument("--items", type=int, default=1500, help="Number of dispatch frames to stream.")
@@ -153,6 +217,11 @@ def main(argv: list[str] | None = None) -> int:
         payload = run_demo_workflow()
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "replay":
+        payload = run_replay_demo()
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if payload["bounded_memory_ok"] else 1
 
     if args.command == "bench":
         fuzzer = WireFuzzerService()

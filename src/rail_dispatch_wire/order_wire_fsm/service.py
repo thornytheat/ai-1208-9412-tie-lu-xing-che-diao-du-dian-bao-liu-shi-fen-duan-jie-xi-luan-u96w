@@ -78,8 +78,45 @@ class OrderWireFsm:
         return self._rulebook
 
     def update_rulebook(self, rulebook: TimetableRulebook) -> None:
-        """Propagate an updated bureau timetable rulebook into the live wire FSM."""
+        """Propagate an updated bureau timetable rulebook into the live wire FSM.
+
+        An already-open half-frame keeps the rulebook version under which it began
+        (frame-level pinning); only subsequent frames validate against the new version.
+        """
         self._rulebook = rulebook
+
+    @property
+    def has_open_frame(self) -> bool:
+        return self._working is not None
+
+    @property
+    def open_frame_rulebook_version(self) -> str:
+        """Rulebook version pinned by the in-flight frame, or the active version when idle."""
+        if self._working is not None:
+            pinned = self._working.sections.get(SectionName.RULE, "")
+            if pinned:
+                return pinned
+        return self._rulebook.rulebook_version
+
+    @property
+    def open_frame_start_offset(self) -> int:
+        return self._working.byte_start if self._working is not None else 0
+
+    @property
+    def open_frame_seq(self) -> int:
+        return self._working.seq_no if self._working is not None else 0
+
+    def restore_after_restart(
+        self,
+        *,
+        last_seq: int,
+        rulebook: TimetableRulebook,
+    ) -> None:
+        """Re-anchor monotonic-sequence bookkeeping after a service restart."""
+        self._rulebook = rulebook
+        self._last_seq = int(last_seq)
+        self._state = FsmState.IDLE
+        self._working = None
 
     def reset_to_resync(self) -> None:
         """Abort any partial frame buffer and wait for the next ZCZC header."""
@@ -322,7 +359,8 @@ class OrderWireFsm:
                 )
             )
             return
-
+        # A frame validates against the rulebook it declared when it began, not a
+        # timetable version that was activated while it was still in flight.
         if frame.rulebook_version != self._rulebook.rulebook_version:
             events.append(
                 self._make_fault(
