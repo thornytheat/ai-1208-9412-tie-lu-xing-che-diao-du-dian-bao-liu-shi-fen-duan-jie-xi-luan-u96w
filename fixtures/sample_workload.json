@@ -1,0 +1,23 @@
+{
+  "bureau_id": "BJ-BUREAU",
+  "rulebook_version": "TT-2026Q4-V1",
+  "allowed_station_prefixes": ["BJ", "ZZ", "SY"],
+  "frames": [
+    {
+      "seq_no": 1,
+      "cmd_no": "BJ-2026-0412",
+      "line": "京沪高铁\\/北京南站-廊坊站",
+      "track": "BJN/G04",
+      "window": "2026-11-18 01:00..2026-11-18 02:30",
+      "text": "封锁北京南站G04股道\\/接触网检修\\\\确认停电"
+    },
+    {
+      "seq_no": 2,
+      "cmd_no": "BJ-2026-0413",
+      "line": "京广高铁\\/郑州东站-许昌东站",
+      "track": "ZZD/UP2",
+      "window": "2026-11-18 03:00..2026-11-18 04:15",
+      "text": "郑州东站上行2道道岔维护作业"
+    }
+  ]
+}

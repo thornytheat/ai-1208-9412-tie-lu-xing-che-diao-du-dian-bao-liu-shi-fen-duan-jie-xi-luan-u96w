@@ -1,0 +1,30 @@
+{
+  "service": "rail_dispatch_wire",
+  "host": "0.0.0.0",
+  "port": 8000,
+  "default_wire_limits": {
+    "max_queue_bytes": 65536,
+    "max_chunk_bytes": 16384,
+    "high_watermark_ratio": 0.8,
+    "max_line_bytes": 4096,
+    "max_frame_bytes": 32768
+  },
+  "bureaus": [
+    {
+      "bureau_id": "BJ-BUREAU",
+      "rulebook_version": "TT-2026Q4-V1",
+      "allowed_station_prefixes": ["BJ", "TJ", "SJ", "ZZ"],
+      "min_window_minutes": 10,
+      "max_window_minutes": 240,
+      "max_repair_ratio": 0.05
+    },
+    {
+      "bureau_id": "SH-BUREAU",
+      "rulebook_version": "TT-2026Q4-V1",
+      "allowed_station_prefixes": ["SH", "NJ", "HZ", "HF"],
+      "min_window_minutes": 10,
+      "max_window_minutes": 240,
+      "max_repair_ratio": 0.05
+    }
+  ]
+}

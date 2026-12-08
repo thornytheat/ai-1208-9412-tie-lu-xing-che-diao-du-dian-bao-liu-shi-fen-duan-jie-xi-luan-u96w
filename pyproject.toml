@@ -1,0 +1,14 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rail-dispatch-wire"
+version = "1.0.0"
+description = "Streaming railway dispatch telegraph parser with garbled half-frame quarantine and resynchronization"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+rail-dispatch-wire = "rail_dispatch_wire.cli:main"

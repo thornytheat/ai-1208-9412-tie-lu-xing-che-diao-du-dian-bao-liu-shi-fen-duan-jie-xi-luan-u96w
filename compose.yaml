@@ -1,0 +1,21 @@
+services:
+  app:
+    build: .
+    ports:
+      - "18311:8000"
+    environment:
+      APP_DATA_DIR: /tmp/rail_dispatch_wire_data
+      PYTHONPATH: /app/src
+      PYTHONUNBUFFERED: "1"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).read()",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 2s
